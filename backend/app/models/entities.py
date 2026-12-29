@@ -191,6 +191,8 @@ class WorkoutLog(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)
     type: str = Field(default="Strength", index=True)  # Strength, Cardio, Calisthenics, Flexibility
+    cardio_type: Optional[str] = Field(default=None, index=True)  # running, cycling, ebike
+    distance_km: Optional[float] = Field(default=None)
     title: str = Field(default="Entrenamiento")
     duration_minutes: int = Field(default=45)
     calories_burned: Optional[int] = None
@@ -210,7 +212,7 @@ class WorkoutBlock(SQLModel, table=True):
 
 
 class Exercise(SQLModel, table=True):
-    """Individual exercise inside a WorkoutBlock with sets, reps, weight, and RPE/fatigue notes."""
+    """Individual exercise inside a WorkoutBlock with sets, reps/seconds, weight (kg), equipment, and RPE/fatigue notes."""
     __tablename__ = "exercises"
     id: Optional[int] = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)
@@ -218,10 +220,12 @@ class Exercise(SQLModel, table=True):
     block_id: Optional[int] = Field(default=None, foreign_key="workout_blocks.id", index=True)
     name: str
     muscle_group: Optional[str] = Field(default="General", index=True)  # Push, Pull, Legs, Core, Cardio, General
-    equipment: Optional[str] = Field(default="barbell")
+    equipment: Optional[str] = Field(default=None)
     sets: int = Field(default=3)
     reps: int = Field(default=10)
-    weight: float = Field(default=0.0)
+    metric_type: str = Field(default="reps")  # reps | seconds
+    duration_seconds: Optional[int] = Field(default=None)
+    weight: float = Field(default=0.0)  # Canonical unit: kg
     notes: Optional[str] = None  # Contexto físico/RPE, ej. "me costó subir, sentí tirón"
     order_index: int = Field(default=1)
 

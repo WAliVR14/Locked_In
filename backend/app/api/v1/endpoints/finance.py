@@ -4,6 +4,7 @@ from datetime import date, datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import or_
 from sqlmodel import Field, SQLModel, Session, select
 
 from app.core.database import get_session
@@ -43,6 +44,15 @@ class TransactionCreate(SQLModel):
     amount: float = Field(gt=0, description="Amount must be greater than 0")
     type: str  # income | expense | credit_charge
     category: str = "General"
+    description: Optional[str] = None
+
+
+class TransactionUpdate(SQLModel):
+    account_id: Optional[int] = None
+    instrument_id: Optional[int] = None
+    amount: Optional[float] = Field(default=None, gt=0, description="Amount must be greater than 0")
+    type: Optional[str] = None  # income | expense | credit_charge
+    category: Optional[str] = None
     description: Optional[str] = None
 
 
@@ -124,13 +134,24 @@ def get_finance_overview(
     ).all()
     account_ids = [acc.id for acc in accounts if acc.id is not None]
 
-    # --- Recent Transactions ---
+    # --- Payment Instruments ---
+    instruments = session.exec(
+        select(PaymentInstrument).where(PaymentInstrument.user_id == current_user.id)
+    ).all()
+    instrument_ids = [instr.id for instr in instruments if instr.id is not None]
+
+    # --- Recent Transactions (accounts + credit cards) ---
     transactions: list[Transaction] = []
+    tx_filters = []
     if account_ids:
+        tx_filters.append(Transaction.account_id.in_(account_ids))
+    if instrument_ids:
+        tx_filters.append(Transaction.instrument_id.in_(instrument_ids))
+    if tx_filters:
         transactions = list(
             session.exec(
                 select(Transaction)
-                .where(Transaction.account_id.in_(account_ids))
+                .where(or_(*tx_filters))
                 .order_by(Transaction.created_at.desc())
                 .limit(30)
             ).all()
@@ -158,11 +179,6 @@ def get_finance_overview(
     # --- Institutions ---
     institutions = session.exec(
         select(Institution).where(Institution.user_id == current_user.id)
-    ).all()
-
-    # --- Payment Instruments ---
-    instruments = session.exec(
-        select(PaymentInstrument).where(PaymentInstrument.user_id == current_user.id)
     ).all()
 
     # --- Savings Funds ---
@@ -361,6 +377,233 @@ def create_transaction(
     return {
         "transaction": new_tx,
         "new_account_balance": account.balance,
+    }
+
+
+NON_EDITABLE_TX_TYPES = ("transfer_out", "transfer_in", "credit_payment")
+EDITABLE_TX_TYPES = ("income", "expense", "credit_charge")
+
+
+def _load_and_revert_transaction_impact(
+    session: Session, user_id: int, transaction_id: int
+) -> tuple[Transaction, Optional[Account], Optional[PaymentInstrument]]:
+    """
+    Shared atomic helper for PATCH and DELETE on transactions.
+    1. Verifies transaction exists and belongs to the authenticated user.
+    2. Rejects paired/ledger-linked operations (transfer_out, transfer_in, credit_payment).
+    3. Reverts the previous balance/debt impact in the current SQL session (no commit yet).
+    """
+    tx = session.get(Transaction, transaction_id)
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+
+    if tx.type in NON_EDITABLE_TX_TYPES or tx.type not in EDITABLE_TX_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Transactions of type '{tx.type}' cannot be edited or deleted directly",
+        )
+
+    old_account: Optional[Account] = None
+    old_instrument: Optional[PaymentInstrument] = None
+
+    if tx.type == "credit_charge":
+        if not tx.instrument_id:
+            raise HTTPException(status_code=404, detail="Transaction instrument not found")
+        old_instrument = session.exec(
+            select(PaymentInstrument).where(
+                PaymentInstrument.id == tx.instrument_id,
+                PaymentInstrument.user_id == user_id,
+            )
+        ).first()
+        if not old_instrument:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        old_instrument.current_debt = round(old_instrument.current_debt - tx.amount, 2)
+        session.add(old_instrument)
+    else:
+        if not tx.account_id:
+            raise HTTPException(status_code=404, detail="Transaction account not found")
+        old_account = session.exec(
+            select(Account).where(
+                Account.id == tx.account_id,
+                Account.user_id == user_id,
+            )
+        ).first()
+        if not old_account:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        if tx.type == "expense":
+            old_account.balance = round(old_account.balance + tx.amount, 2)
+        else:
+            old_account.balance = round(old_account.balance - tx.amount, 2)
+        session.add(old_account)
+
+    return tx, old_account, old_instrument
+
+
+@router.patch("/transactions/{transaction_id}")
+def update_transaction(
+    transaction_id: int,
+    payload: TransactionUpdate,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    """
+    Atomically edit an existing transaction (account/bank, credit card, amount, type, category, note).
+    Reverts the original balance/debt impact and applies the updated impact in a single Unit of Work.
+    """
+    tx, old_account, old_instrument = _load_and_revert_transaction_impact(
+        session, current_user.id, transaction_id
+    )
+
+    new_type = payload.type if payload.type is not None else tx.type
+    if new_type not in EDITABLE_TX_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Transaction type must be one of: {EDITABLE_TX_TYPES}",
+        )
+
+    new_amount = payload.amount if payload.amount is not None else tx.amount
+    new_category = payload.category if payload.category is not None else tx.category
+    new_description = (
+        payload.description if "description" in payload.model_fields_set else tx.description
+    )
+
+    target_account: Optional[Account] = None
+    target_instrument: Optional[PaymentInstrument] = None
+
+    if new_type == "credit_charge":
+        target_instrument_id = (
+            payload.instrument_id if payload.instrument_id is not None else tx.instrument_id
+        )
+        if not target_instrument_id:
+            raise HTTPException(
+                status_code=400, detail="credit_charge requires instrument_id"
+            )
+        if old_instrument and old_instrument.id == target_instrument_id:
+            target_instrument = old_instrument
+        else:
+            target_instrument = session.exec(
+                select(PaymentInstrument).where(
+                    PaymentInstrument.id == target_instrument_id,
+                    PaymentInstrument.user_id == current_user.id,
+                )
+            ).first()
+            if not target_instrument:
+                raise HTTPException(status_code=404, detail="Payment instrument not found")
+        if target_instrument.instrument_type != "credit_card":
+            raise HTTPException(status_code=400, detail="Instrument is not a credit card")
+
+        target_instrument.current_debt = round(target_instrument.current_debt + new_amount, 2)
+        session.add(target_instrument)
+        tx.account_id = None
+        tx.instrument_id = target_instrument.id
+    else:
+        target_account_id = (
+            payload.account_id if payload.account_id is not None else tx.account_id
+        )
+        if not target_account_id:
+            raise HTTPException(
+                status_code=400, detail="income/expense transactions require account_id"
+            )
+        if old_account and old_account.id == target_account_id:
+            target_account = old_account
+        else:
+            target_account = session.exec(
+                select(Account).where(
+                    Account.id == target_account_id,
+                    Account.user_id == current_user.id,
+                )
+            ).first()
+            if not target_account:
+                raise HTTPException(status_code=404, detail="Account not found")
+
+        if new_type == "expense":
+            target_account.balance = round(target_account.balance - new_amount, 2)
+        else:
+            target_account.balance = round(target_account.balance + new_amount, 2)
+        session.add(target_account)
+        tx.account_id = target_account.id
+        tx.instrument_id = None
+
+    tx.amount = new_amount
+    tx.type = new_type
+    tx.category = new_category
+    tx.description = new_description
+    session.add(tx)
+    session.flush()
+
+    emit_event(
+        session,
+        current_user.id,
+        EventType.TRANSACTION_UPDATED,
+        "finance",
+        {
+            "transaction_id": tx.id,
+            "type": tx.type,
+            "amount": tx.amount,
+            "account_id": tx.account_id,
+            "instrument_id": tx.instrument_id,
+            "category": tx.category,
+        },
+    )
+
+    session.commit()
+    session.refresh(tx)
+    if target_account:
+        session.refresh(target_account)
+    if target_instrument:
+        session.refresh(target_instrument)
+
+    response: dict = {"transaction": tx}
+    if target_account:
+        response["new_account_balance"] = target_account.balance
+    if target_instrument:
+        response["instrument_current_debt"] = target_instrument.current_debt
+    return response
+
+
+@router.delete("/transactions/{transaction_id}", status_code=status.HTTP_200_OK)
+def delete_transaction(
+    transaction_id: int,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    """
+    Atomically delete an existing transaction and revert its balance/debt impact.
+    Rejects paired transactions (transfer_out, transfer_in, credit_payment).
+    """
+    tx, old_account, old_instrument = _load_and_revert_transaction_impact(
+        session, current_user.id, transaction_id
+    )
+
+    audit_payload = {
+        "transaction_id": tx.id,
+        "type": tx.type,
+        "amount": tx.amount,
+        "account_id": tx.account_id,
+        "instrument_id": tx.instrument_id,
+    }
+    session.delete(tx)
+    session.flush()
+
+    emit_event(
+        session,
+        current_user.id,
+        EventType.TRANSACTION_DELETED,
+        "finance",
+        audit_payload,
+    )
+
+    session.commit()
+    if old_account:
+        session.refresh(old_account)
+    if old_instrument:
+        session.refresh(old_instrument)
+
+    return {
+        "message": "Transaction deleted successfully",
+        "transaction_id": transaction_id,
+        "reverted_account_balance": old_account.balance if old_account else None,
+        "reverted_instrument_debt": old_instrument.current_debt if old_instrument else None,
     }
 
 

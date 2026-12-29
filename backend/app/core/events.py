@@ -19,6 +19,8 @@ class EventType:
     CREDIT_CHARGE_RECORDED = "CreditChargeRecorded"
     SUBSCRIPTION_CREATED = "SubscriptionCreated"
     DEBT_CREATED = "DebtCreated"
+    TRANSACTION_UPDATED = "TransactionUpdated"
+    TRANSACTION_DELETED = "TransactionDeleted"
 
 
 # Type for subscriber functions: they receive (session, user_id, payload_dict)

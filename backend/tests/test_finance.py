@@ -336,3 +336,151 @@ def test_safe_to_spend_daily_calculation():
         assert "net_liquidity" in overview
         # With no credit debt, net_liquidity should equal or approximate liquid balance
         assert overview["net_liquidity"] >= 0.0
+
+
+def test_edit_transaction_amount_and_switch_bank_account():
+    """
+    Editing a transaction's amount and bank account must atomically revert
+    the original account balance and apply the new impact to the target account.
+    """
+    with TestClient(app) as client:
+        headers = _auth_headers(client)
+        acc_a = _create_account(client, headers, name="BBVA Edit A", balance=5000.0)
+        acc_b = _create_account(client, headers, name="Nu Edit B", balance=3000.0)
+
+        # Create $500 expense on acc_a -> acc_a becomes 4500
+        tx_res = client.post(
+            "/api/v1/finance/transactions",
+            json={
+                "account_id": acc_a["id"],
+                "amount": 500.0,
+                "type": "expense",
+                "category": "Comida",
+                "description": "Tacos",
+            },
+            headers=headers,
+        )
+        assert tx_res.status_code == 201
+        tx_id = tx_res.json()["transaction"]["id"]
+        assert tx_res.json()["new_account_balance"] == 4500.0
+
+        # Edit: move to acc_b and change amount to 750.0, category & note
+        patch_res = client.patch(
+            f"/api/v1/finance/transactions/{tx_id}",
+            json={
+                "account_id": acc_b["id"],
+                "amount": 750.0,
+                "category": "Despensa",
+                "description": "Súper semanal",
+            },
+            headers=headers,
+        )
+        assert patch_res.status_code == 200
+        updated = patch_res.json()["transaction"]
+        assert updated["account_id"] == acc_b["id"]
+        assert updated["amount"] == 750.0
+        assert updated["category"] == "Despensa"
+        assert updated["description"] == "Súper semanal"
+        assert patch_res.json()["new_account_balance"] == 2250.0
+
+        # Verify acc_a was fully restored to 5000.0 and acc_b is 2250.0
+        overview = client.get("/api/v1/finance/overview", headers=headers).json()
+        acc_map = {a["id"]: a["balance"] for a in overview["accounts"]}
+        assert acc_map[acc_a["id"]] == 5000.0
+        assert acc_map[acc_b["id"]] == 2250.0
+
+
+def test_edit_transaction_switch_debit_to_credit_card_and_delete():
+    """
+    Switching an expense from debit account to credit_charge must restore debit balance,
+    add debt to credit card, appear in recent_transactions, and DELETE must revert card debt.
+    """
+    with TestClient(app) as client:
+        headers = _auth_headers(client)
+        debit = _create_account(client, headers, name="Santander Débito", balance=4000.0)
+        card = client.post(
+            "/api/v1/finance/instruments",
+            json={
+                "name": "Plata Card",
+                "instrument_type": "credit_card",
+                "credit_limit": 20000.0,
+            },
+            headers=headers,
+        ).json()
+
+        # Expense of 600 on debit -> debit = 3400
+        tx_res = client.post(
+            "/api/v1/finance/transactions",
+            json={
+                "account_id": debit["id"],
+                "amount": 600.0,
+                "type": "expense",
+                "category": "Transporte",
+                "description": "Uber",
+            },
+            headers=headers,
+        )
+        assert tx_res.status_code == 201
+        tx_id = tx_res.json()["transaction"]["id"]
+
+        # Switch to credit_charge on card -> debit restored to 4000, card debt = 600
+        patch_res = client.patch(
+            f"/api/v1/finance/transactions/{tx_id}",
+            json={
+                "type": "credit_charge",
+                "instrument_id": card["id"],
+                "amount": 650.0,
+            },
+            headers=headers,
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["instrument_current_debt"] == 650.0
+
+        overview = client.get("/api/v1/finance/overview", headers=headers).json()
+        acc_map = {a["id"]: a["balance"] for a in overview["accounts"]}
+        assert acc_map[debit["id"]] == 4000.0
+        recent_ids = [t["id"] for t in overview["recent_transactions"]]
+        assert tx_id in recent_ids
+
+        # Delete the credit_charge -> card debt reverts to 0.0
+        del_res = client.delete(f"/api/v1/finance/transactions/{tx_id}", headers=headers)
+        assert del_res.status_code == 200
+        assert del_res.json()["reverted_instrument_debt"] == 0.0
+
+
+def test_edit_or_delete_transfer_rejected():
+    """
+    Paired transactions (transfer_out, transfer_in, credit_payment) must return 400
+    on direct PATCH or DELETE to protect double-entry integrity.
+    """
+    with TestClient(app) as client:
+        headers = _auth_headers(client)
+        acc_1 = _create_account(client, headers, name="Transfer A", balance=2000.0)
+        acc_2 = _create_account(client, headers, name="Transfer B", balance=1000.0)
+
+        tr_res = client.post(
+            "/api/v1/finance/transfers",
+            json={
+                "from_account_id": acc_1["id"],
+                "to_account_id": acc_2["id"],
+                "amount": 300.0,
+            },
+            headers=headers,
+        )
+        assert tr_res.status_code == 201
+
+        overview = client.get("/api/v1/finance/overview", headers=headers).json()
+        transfer_tx = next(
+            t for t in overview["recent_transactions"] if t["type"] in ("transfer_out", "transfer_in")
+        )
+        tx_out_id = transfer_tx["id"]
+
+        patch_res = client.patch(
+            f"/api/v1/finance/transactions/{tx_out_id}",
+            json={"amount": 500.0},
+            headers=headers,
+        )
+        assert patch_res.status_code == 400
+
+        del_res = client.delete(f"/api/v1/finance/transactions/{tx_out_id}", headers=headers)
+        assert del_res.status_code == 400
