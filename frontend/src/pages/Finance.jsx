@@ -15,6 +15,8 @@ import {
   Repeat2,
   AlertTriangle,
   BookOpen,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import {
   RetroCard,
@@ -72,11 +74,13 @@ export default function Finance({ onDataChange }) {
   const [showDebtModal, setShowDebtModal] = useState(false);
   const [showSubModal, setShowSubModal] = useState(false);
 
-  // ---- Quick Transaction form ----
+  // ---- Quick Transaction form (create + edit) ----
+  const [editingTx, setEditingTx] = useState(null);
+  const [txError, setTxError] = useState('');
   const [txType, setTxType] = useState('expense');
   const [txPayMethod, setTxPayMethod] = useState('account'); // 'account' | 'card'
   const [txAmount, setTxAmount] = useState('');
-  const [txCategory, setTxCategory] = useState('Food');
+  const [txCategory, setTxCategory] = useState('Comida');
   const [txDesc, setTxDesc] = useState('');
   const [selectedAccountId, setSelectedAccountId] = useState('');
   const [selectedInstrumentId, setSelectedInstrumentId] = useState('');
@@ -198,33 +202,96 @@ export default function Finance({ onDataChange }) {
     await refreshFinance();
   };
 
+  const openNewTxModal = () => {
+    setEditingTx(null);
+    setTxError('');
+    setTxType('expense');
+    setTxPayMethod('account');
+    setTxAmount('');
+    setTxCategory('Comida');
+    setTxDesc('');
+    setShowTxModal(true);
+  };
+
+  const openEditTxModal = (tx) => {
+    setEditingTx(tx);
+    setTxError('');
+    setTxAmount(String(tx.amount));
+    setTxCategory(tx.category || 'General');
+    setTxDesc(tx.description || '');
+    if (tx.type === 'credit_charge') {
+      setTxType('expense');
+      setTxPayMethod('card');
+      if (tx.instrument_id) setSelectedInstrumentId(String(tx.instrument_id));
+    } else {
+      setTxType(tx.type === 'income' ? 'income' : 'expense');
+      setTxPayMethod('account');
+      if (tx.account_id) setSelectedAccountId(String(tx.account_id));
+    }
+    setShowTxModal(true);
+  };
+
+  const handleDeleteTransaction = async (txId) => {
+    if (!window.confirm('¿Eliminar esta transacción y revertir su saldo?')) return;
+    try {
+      await api.delete(`/finance/transactions/${txId}`);
+      if (editingTx && editingTx.id === txId) {
+        setShowTxModal(false);
+        setEditingTx(null);
+      }
+      await refreshFinance();
+    } catch (err) {
+      setTxError(err?.response?.data?.detail || 'No se pudo eliminar la transacción');
+    }
+  };
+
   const handleQuickTransaction = async (e) => {
     e.preventDefault();
     if (!txAmount) return;
+    setTxError('');
 
-    if (txType === 'income' || txPayMethod === 'account') {
-      if (!selectedAccountId) return;
-      await api.post('/finance/transactions', {
-        account_id: Number(selectedAccountId),
-        amount: Number(txAmount),
-        type: txType,
-        category: txCategory,
-        description: txDesc || txCategory,
-      });
-    } else {
-      // credit_charge
-      if (!selectedInstrumentId) return;
-      await api.post('/finance/transactions', {
-        instrument_id: Number(selectedInstrumentId),
-        amount: Number(txAmount),
-        type: 'credit_charge',
-        category: txCategory,
-        description: txDesc || txCategory,
-      });
+    const isCredit = txType === 'expense' && txPayMethod === 'card';
+    const payload = isCredit
+      ? {
+          instrument_id: Number(selectedInstrumentId),
+          account_id: null,
+          amount: Number(txAmount),
+          type: 'credit_charge',
+          category: txCategory,
+          description: txDesc || txCategory,
+        }
+      : {
+          account_id: Number(selectedAccountId),
+          instrument_id: null,
+          amount: Number(txAmount),
+          type: txType,
+          category: txCategory,
+          description: txDesc || txCategory,
+        };
+
+    if (isCredit && !selectedInstrumentId) {
+      setTxError('Selecciona una tarjeta de crédito.');
+      return;
     }
-    setTxAmount(''); setTxDesc('');
-    setShowTxModal(false);
-    await refreshFinance();
+    if (!isCredit && !selectedAccountId) {
+      setTxError('Selecciona una cuenta bancaria.');
+      return;
+    }
+
+    try {
+      if (editingTx) {
+        await api.patch(`/finance/transactions/${editingTx.id}`, payload);
+      } else {
+        await api.post('/finance/transactions', payload);
+      }
+      setTxAmount('');
+      setTxDesc('');
+      setEditingTx(null);
+      setShowTxModal(false);
+      await refreshFinance();
+    } catch (err) {
+      setTxError(err?.response?.data?.detail || 'Error al guardar la transacción');
+    }
   };
 
   const handleTransfer = async (e) => {
@@ -543,14 +610,21 @@ export default function Finance({ onDataChange }) {
                   tx.type === 'transfer_out' ||
                   tx.type === 'credit_payment';
                 const isCredit = tx.type === 'credit_charge';
+                const isEditable = ['income', 'expense', 'credit_charge'].includes(tx.type);
+                const sourceName = tx.account_id
+                  ? overview.accounts.find((a) => a.id === tx.account_id)?.name
+                  : tx.instrument_id
+                    ? overview.instruments.find((i) => i.id === tx.instrument_id)?.name
+                    : null;
+
                 return (
                   <div
                     key={tx.id}
-                    className="p-4 flex items-center justify-between hover:bg-maiz-soft/40 transition"
+                    className="p-3.5 sm:p-4 flex items-center justify-between gap-2 hover:bg-maiz-soft/40 transition"
                   >
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <div
-                        className={`p-2 rounded-xl border border-tinta ${isCredit
+                        className={`p-2 rounded-xl border border-tinta shrink-0 ${isCredit
                             ? 'bg-cempasuchil/15 text-cempasuchil-dark'
                             : isExpense
                               ? 'bg-semantic-danger/15 text-semantic-danger'
@@ -565,24 +639,49 @@ export default function Finance({ onDataChange }) {
                           <TrendingUp className="w-4 h-4" />
                         )}
                       </div>
-                      <div>
-                        <p className="text-sm font-bold text-tinta">
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-tinta truncate">
                           {tx.description || tx.category}
                         </p>
-                        <span className="text-xs font-medium text-tinta-muted">{tx.category}</span>
+                        <span className="text-xs font-medium text-tinta-muted block truncate">
+                          {tx.category}
+                          {sourceName ? ` · ${sourceName}` : ''}
+                        </span>
                       </div>
                     </div>
-                    <span
-                      className={`font-extrabold font-display text-sm ${isCredit
-                          ? 'text-cempasuchil-dark'
-                          : isExpense
-                            ? 'text-semantic-danger'
-                            : 'text-nopal'
-                        }`}
-                    >
-                      {isExpense ? '-' : isCredit ? '⬆' : '+'}
-                      {fmtMXN(tx.amount)}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`font-extrabold font-display text-sm mr-1 ${isCredit
+                            ? 'text-cempasuchil-dark'
+                            : isExpense
+                              ? 'text-semantic-danger'
+                              : 'text-nopal'
+                          }`}
+                      >
+                        {isExpense ? '-' : isCredit ? '⬆' : '+'}
+                        {fmtMXN(tx.amount)}
+                      </span>
+                      {isEditable && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openEditTxModal(tx)}
+                            title="Editar transacción"
+                            className="p-2 rounded-lg border border-tinta/25 bg-crema hover:bg-maiz-soft text-tinta-muted hover:text-nopal transition"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTransaction(tx.id)}
+                            title="Eliminar transacción"
+                            className="p-2 rounded-lg border border-tinta/25 bg-crema hover:bg-semantic-danger/15 text-tinta-muted hover:text-semantic-danger transition"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -839,7 +938,7 @@ export default function Finance({ onDataChange }) {
       {/* ── Floating Action Button ── */}
       {overview.accounts.length > 0 && (
         <button
-          onClick={() => setShowTxModal(true)}
+          onClick={openNewTxModal}
           title="Quick Transaction"
           className="fixed bottom-20 md:bottom-8 right-6 w-14 h-14 bg-cempasuchil hover:bg-cempasuchil-dark text-crema border-2 border-tinta rounded-full shadow-vintage flex items-center justify-center transition-all active:translate-x-[2px] active:translate-y-[2px] active:shadow-none z-40"
         >
@@ -851,9 +950,22 @@ export default function Finance({ onDataChange }) {
           MODALS
       ══════════════════════════════════════════════════════════════ */}
 
-      {/* Quick Transaction */}
-      <RetroModal isOpen={showTxModal} onClose={() => setShowTxModal(false)} title="Entrada Rápida">
+      {/* Quick Transaction (Create / Edit) */}
+      <RetroModal
+        isOpen={showTxModal}
+        onClose={() => {
+          setShowTxModal(false);
+          setEditingTx(null);
+          setTxError('');
+        }}
+        title={editingTx ? 'Editar Transacción' : 'Entrada Rápida'}
+      >
         <form onSubmit={handleQuickTransaction} className="space-y-4">
+          {txError && (
+            <div className="p-2.5 rounded-xl border-2 border-semantic-danger bg-semantic-danger/10 text-semantic-danger text-xs font-bold">
+              {txError}
+            </div>
+          )}
           {/* Type toggle */}
           <div className="grid grid-cols-2 gap-2 bg-crema-sunken p-1.5 rounded-xl border-2 border-tinta">
             {['expense', 'income'].map((t) => (
@@ -966,8 +1078,17 @@ export default function Finance({ onDataChange }) {
             className="w-full bg-crema border-2 border-tinta rounded-xl px-3 py-2.5 text-sm text-tinta placeholder:text-tinta-soft"
           />
           <RetroButton type="submit" variant="accent" className="w-full py-3">
-            Guardar Transacción
+            {editingTx ? 'Guardar Cambios' : 'Guardar Transacción'}
           </RetroButton>
+          {editingTx && (
+            <button
+              type="button"
+              onClick={() => handleDeleteTransaction(editingTx.id)}
+              className="w-full py-2.5 rounded-xl border-2 border-semantic-danger/50 text-semantic-danger text-xs font-bold hover:bg-semantic-danger/10 transition flex items-center justify-center gap-1.5"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Eliminar transacción y revertir saldo
+            </button>
+          )}
         </form>
       </RetroModal>
 

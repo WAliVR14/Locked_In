@@ -209,3 +209,120 @@ def test_workout_with_blocks_and_ai_coach():
 
         dominadas_sug = next(s for s in coach_data["suggestions"] if s["exercise"] == "Dominadas Lastradas")
         assert "Descarga" in dominadas_sug["action"] or "Mantener" in dominadas_sug["action"]
+
+
+def test_create_cardio_sessions_and_ai_coach():
+    """
+    Verify running, cycling, and ebike cardio sessions persist cardio_type & distance_km
+    and generate tailored AI Coach feedback with pace/speed metrics.
+    """
+    with TestClient(app) as client:
+        auth_res = client.post("/api/v1/auth/demo-login")
+        token = auth_res.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        for cardio_type, dist, mins, note in [
+            ("running", 6.0, 33, "Ritmo fluido y cómodo"),
+            ("cycling", 22.5, 60, "Subida constante"),
+            ("ebike", 18.0, 45, "Asistencia eco en parque"),
+        ]:
+            res = client.post(
+                "/api/v1/health-metrics/workouts",
+                json={
+                    "title": f"Sesión {cardio_type}",
+                    "type": "Cardio",
+                    "cardio_type": cardio_type,
+                    "distance_km": dist,
+                    "duration_minutes": mins,
+                    "notes": note,
+                    "date": date.today().isoformat(),
+                },
+                headers=headers,
+            )
+            assert res.status_code == 201
+            data = res.json()
+            assert data["cardio_type"] == cardio_type
+            assert data["distance_km"] == dist
+
+            coach = client.post(
+                f"/api/v1/health-metrics/workouts/{data['id']}/ai-coach",
+                headers=headers,
+            )
+            assert coach.status_code == 200
+            coach_data = coach.json()
+            assert coach_data["cardio_type"] == cardio_type
+            assert coach_data["distance_km"] == dist
+            assert coach_data["cardio_metrics"] is not None
+            assert len(coach_data["suggestions"]) > 0
+
+
+def test_isometric_seconds_equipment_and_lb_unit_ai_coach():
+    """
+    Verify isometric exercises (metric_type='seconds', duration_seconds), optional equipment chips,
+    canonical kg persistence, and lb formatting in AI Coach.
+    """
+    with TestClient(app) as client:
+        auth_res = client.post("/api/v1/auth/demo-login")
+        token = auth_res.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        payload = {
+            "title": "Fullbody Móvil Sprint 6",
+            "type": "Strength",
+            "duration_minutes": 50,
+            "date": date.today().isoformat(),
+            "blocks": [
+                {
+                    "name": "Bloque 1 - Empuje y Core",
+                    "block_order": 1,
+                    "exercises": [
+                        {
+                            "name": "Press Inclinado",
+                            "sets": 4,
+                            "reps": 8,
+                            "metric_type": "reps",
+                            "weight": 22.6796,  # 50 lb canonical in kg
+                            "equipment": "Mancuernas",
+                            "notes": "Muy fluido, listo para subir",
+                            "order_index": 1,
+                        },
+                        {
+                            "name": "Plancha Frontal",
+                            "sets": 3,
+                            "reps": 0,
+                            "metric_type": "seconds",
+                            "duration_seconds": 60,
+                            "weight": 0.0,
+                            "equipment": "Peso corporal",
+                            "notes": "Sólido y fácil",
+                            "order_index": 2,
+                        },
+                    ],
+                }
+            ],
+        }
+
+        res = client.post("/api/v1/health-metrics/workouts", json=payload, headers=headers)
+        assert res.status_code == 201
+        data = res.json()
+        ex_list = data["blocks"][0]["exercises"]
+        assert ex_list[0]["equipment"] == "Mancuernas"
+        assert ex_list[0]["metric_type"] == "reps"
+        assert ex_list[1]["metric_type"] == "seconds"
+        assert ex_list[1]["duration_seconds"] == 60
+        assert ex_list[1]["equipment"] == "Peso corporal"
+
+        # Request AI coach in lb unit
+        coach_res = client.post(
+            f"/api/v1/health-metrics/workouts/{data['id']}/ai-coach?unit=lb",
+            headers=headers,
+        )
+        assert coach_res.status_code == 200
+        coach_data = coach_res.json()
+        assert coach_data["preferred_unit"] == "lb"
+        press_sug = next(s for s in coach_data["suggestions"] if "Press Inclinado" in s["exercise"])
+        assert "lb" in press_sug["action"]
+        assert "Mancuernas" in press_sug["exercise"]
+
+        plank_sug = next(s for s in coach_data["suggestions"] if "Plancha Frontal" in s["exercise"])
+        assert "70s" in plank_sug["action"]
